@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:simple_live_core/simple_live_core.dart';
 import 'package:simple_live_core/src/common/http_client.dart';
@@ -285,6 +286,161 @@ void main() {
       'https://cdn.example/live.flv?x=2',
       'https://mcdn.example/live.flv?x=1',
     ]);
+  });
+
+  group('斗鱼较高轮数签名', () {
+    Map<String, dynamic> descriptor(Object rounds, {bool special = false}) => {
+      'key': 'synthetic-key',
+      'rand_str': 'synthetic-seed',
+      'enc_data': 'synthetic-data',
+      'enc_time': rounds,
+      'expire_at': DateTime.now().millisecondsSinceEpoch ~/ 1000 + 3600,
+      'is_special': special ? 1 : 0,
+    };
+
+    test('允许 1–4096 轮及整数字符串，保留过期和字段校验', () {
+      final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      for (final rounds in [1, 16, 17, 1000, 4096, '1000']) {
+        expect(
+          DouyuUtils.isEncryptionKeyUsable(descriptor(rounds), nowSeconds: now),
+          isTrue,
+          reason: 'enc_time=$rounds',
+        );
+      }
+      for (final rounds in [-1, 0, 4097, 1000000000, 'invalid']) {
+        expect(
+          DouyuUtils.isEncryptionKeyUsable(descriptor(rounds), nowSeconds: now),
+          isFalse,
+          reason: 'enc_time=$rounds',
+        );
+      }
+      for (final field in ['key', 'rand_str', 'enc_data']) {
+        expect(
+          DouyuUtils.isEncryptionKeyUsable(
+            descriptor(1000)..remove(field),
+            nowSeconds: now,
+          ),
+          isFalse,
+        );
+      }
+      expect(
+        DouyuUtils.isEncryptionKeyUsable(
+          descriptor(1000)..['expire_at'] = now + 30,
+          nowSeconds: now,
+        ),
+        isFalse,
+      );
+    });
+
+    test('普通和特殊签名与独立 Python hashlib 轮数向量一致', () async {
+      // 中间 secret 和无盐 auth 由 Python hashlib 独立生成。
+      // 普通签名只将表单中的动态时间戳追加到已知 secret，避免复写轮数循环。
+      const vectors = [
+        (
+          1,
+          'dc0d77f2b9f5319c2b55de058963e023',
+          '58c718e8c7665f6809f8bb56ea8baa22',
+        ),
+        (
+          16,
+          '4057710aa921009ed661d1c17092cdbf',
+          'ee5606fb40f8a303beceffbdc282a356',
+        ),
+        (
+          17,
+          'ee5606fb40f8a303beceffbdc282a356',
+          '2660d9590f0c402237e664c0db4a7801',
+        ),
+        (
+          1000,
+          '66b4fadb921813fa207245d9d2aed1e3',
+          '4fd67eb495a371af171bf006e5b367a7',
+        ),
+        (
+          4096,
+          '0b42cadbc4a48b82a322df321aca3fca',
+          '7640f4ab25bd81a3de865f50faeaed67',
+        ),
+      ];
+      for (final (rounds, secret, specialAuth) in vectors) {
+        for (final special in [false, true]) {
+          mockHttp((request) {
+            expect(request.uri.path, '/wgapi/livenc/liveweb/websec/getEncryption');
+            expect(request.queryParameters['did'], DouyuUtils.deviceId);
+            return {'error': 0, 'data': descriptor(rounds, special: special)};
+          });
+          final before = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+          final form = Uri.splitQueryString(
+            await DouyuUtils.buildSignedData(
+              roomId: '24422',
+              rate: 2,
+              cdn: 'test-cdn',
+              forceRefresh: true,
+            ),
+          );
+          final after = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+          expect(int.parse(form['tt']!), inInclusiveRange(before, after));
+          final expected = special
+              ? specialAuth
+              : md5
+                    .convert(
+                      utf8.encode('${secret}synthetic-key24422${form['tt']}'),
+                    )
+                    .toString();
+          expect(form['auth'], expected, reason: '$rounds / special=$special');
+          expect(form['did'], DouyuUtils.deviceId);
+          expect(form['enc_data'], 'synthetic-data');
+          expect(form['rate'], '2');
+          expect(form['cdn'], 'test-cdn');
+        }
+      }
+    });
+
+    test('较高轮数描述符可缓存并读取清晰度及所选播放地址', () async {
+      var encryptionRequests = 0;
+      var playRequests = 0;
+      mockHttp((request) {
+        if (request.uri.path.endsWith('/getEncryption')) {
+          encryptionRequests++;
+          return {'error': 0, 'data': descriptor('1000', special: true)};
+        }
+        expect(request.uri.path, '/lapi/live/getH5PlayV1/24422');
+        final form = Uri.splitQueryString(request.data as String);
+        expect(form['auth'], '4fd67eb495a371af171bf006e5b367a7');
+        expect(form['rate'], playRequests++ == 0 ? '-1' : '2');
+        return {
+          'error': 0,
+          'data': {
+            'multirates': [
+              {'name': '原画', 'rate': 0},
+              {'name': '高清', 'rate': 2},
+            ],
+            'cdnsWithName': [
+              {'cdn': 'test-cdn'},
+            ],
+            'rtmp_url': 'https://cdn.example',
+            'rtmp_live': 'live.flv?synthetic=1',
+          },
+        };
+      });
+      await DouyuUtils.buildSignedData(roomId: '24422', forceRefresh: true);
+      final site = DouyuSite();
+      final detail = _detail('24422');
+      final qualities = await site.getPlayQualites(detail: detail);
+      expect(qualities.map((quality) => quality.quality), ['原画', '高清']);
+      final urls = await site.getPlayUrls(detail: detail, quality: qualities.last);
+      expect(urls.urls, ['https://cdn.example/live.flv?synthetic=1']);
+      expect(encryptionRequests, 1);
+      expect(playRequests, 2);
+    });
+
+    test('强制刷新仍拒绝超出上限的描述符', () async {
+      mockHttp((_) => {'error': 0, 'data': descriptor(4097)});
+      await expectLater(
+        DouyuUtils.buildSignedData(roomId: '24422', forceRefresh: true),
+        throwsA(isA<FormatException>()),
+      );
+    });
   });
 
   test('WebSocket error/onDone只安排一次重连并切备用端点', () async {

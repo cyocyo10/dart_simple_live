@@ -10,6 +10,8 @@ import 'package:simple_live_core/src/common/http_client.dart';
 class DouyuUtils {
   static const String _apiGetEncryption =
       'https://www.douyu.com/wgapi/livenc/liveweb/websec/getEncryption';
+  // 支持超过旧版 16 轮的描述符，同时限制异常响应的 CPU 开销。
+  static const int _maximumHashRounds = 4096;
   static const int _expirySafetySeconds = 30;
   static const int _maximumCacheAgeSeconds = 5 * 60;
 
@@ -43,7 +45,7 @@ class DouyuUtils {
         expiresAt > nowSeconds + safetySeconds &&
         encTime != null &&
         encTime > 0 &&
-        encTime <= 16 &&
+        encTime <= _maximumHashRounds &&
         _nonEmpty(value['key']) &&
         _nonEmpty(value['rand_str']) &&
         _nonEmpty(value['enc_data']);
