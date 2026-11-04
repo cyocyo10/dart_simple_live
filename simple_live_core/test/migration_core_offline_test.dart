@@ -365,7 +365,10 @@ void main() {
       for (final (rounds, secret, specialAuth) in vectors) {
         for (final special in [false, true]) {
           mockHttp((request) {
-            expect(request.uri.path, '/wgapi/livenc/liveweb/websec/getEncryption');
+            expect(
+              request.uri.path,
+              '/wgapi/livenc/liveweb/websec/getEncryption',
+            );
             expect(request.queryParameters['did'], DouyuUtils.deviceId);
             return {'error': 0, 'data': descriptor(rounds, special: special)};
           });
@@ -428,7 +431,10 @@ void main() {
       final detail = _detail('24422');
       final qualities = await site.getPlayQualites(detail: detail);
       expect(qualities.map((quality) => quality.quality), ['原画', '高清']);
-      final urls = await site.getPlayUrls(detail: detail, quality: qualities.last);
+      final urls = await site.getPlayUrls(
+        detail: detail,
+        quality: qualities.last,
+      );
       expect(urls.urls, ['https://cdn.example/live.flv?synthetic=1']);
       expect(encryptionRequests, 1);
       expect(playRequests, 2);
@@ -438,7 +444,9 @@ void main() {
       mockHttp((_) => {'error': 0, 'data': descriptor(4097)});
       await expectLater(
         DouyuUtils.buildSignedData(roomId: '24422', forceRefresh: true),
-        throwsA(isA<FormatException>()),
+        throwsA(
+          isA<DouyuApiException>().having((e) => e.code, 'code', 'sign_rounds'),
+        ),
       );
     });
   });

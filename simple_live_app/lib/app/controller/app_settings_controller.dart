@@ -618,7 +618,7 @@ class AppSettingsController extends GetxController {
   var douyuCookie = "".obs;
   Future<void> setDouyuCookie(String e, {bool persist = true}) async {
     douyuCookie.value = e.trim();
-    // 下发到 core 取流签名模块;dy_did/acf_did 会由进程 did 取代
+    // 下发到 core；保留登录 DID，并在账号变化时隔离签名缓存
     DouyuUtils.accountCookie = douyuCookie.value;
     if (persist) {
       await LocalStorageService.instance.setValue(

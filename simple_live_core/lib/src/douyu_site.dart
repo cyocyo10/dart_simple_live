@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:math';
 
 import 'package:simple_live_core/src/common/http_client.dart';
+import 'package:simple_live_core/src/common/core_log.dart';
 import 'package:simple_live_core/src/danmaku/douyu_danmaku.dart';
 import 'package:simple_live_core/src/douyu_utils.dart';
 import 'package:simple_live_core/src/interface/live_danmaku.dart';
@@ -19,6 +20,26 @@ import 'package:simple_live_core/src/model/live_category_result.dart';
 import 'package:html_unescape/html_unescape.dart';
 
 class DouyuSite implements LiveSite {
+  final Map<String, ({int revision, DateTime at, String reason})> _guestRooms =
+      {};
+  static const _guestRecoveryLifetime = Duration(minutes: 5);
+
+  bool _useGuest(String roomId, {bool refreshMetadata = false}) {
+    final now = DateTime.now();
+    _guestRooms.removeWhere(
+      (_, entry) =>
+          entry.revision != DouyuUtils.accountRevision ||
+          now.isBefore(entry.at),
+    );
+    final entry = _guestRooms[roomId];
+    if (refreshMetadata &&
+        entry != null &&
+        now.difference(entry.at) >= _guestRecoveryLifetime) {
+      _guestRooms.remove(roomId);
+    }
+    return _guestRooms.containsKey(roomId);
+  }
+
   @override
   String id = "douyu";
 
@@ -99,8 +120,101 @@ class DouyuSite implements LiveSite {
   Future<List<LivePlayQuality>> getPlayQualites({
     required LiveRoomDetail detail,
   }) async {
-    List<LivePlayQuality> qualities = [];
-    var playData = await _requestPlayData(detail.roomId, rate: -1);
+    final roomId = detail.roomId;
+    final revision = DouyuUtils.accountRevision;
+    final alreadyGuest = _useGuest(roomId, refreshMetadata: true);
+    final expired = DouyuUtils.isAccountSessionKnownExpired;
+    try {
+      if (expired && !alreadyGuest) {
+        try {
+          return await _recoverGuest(roomId, revision, reason: 'expired');
+        } on DouyuApiException catch (error) {
+          if (error.code == 'identity_changed') rethrow;
+          throw DouyuApiException(
+            'session_expired',
+            httpStatus: error.httpStatus,
+            apiCode: error.apiCode,
+          );
+        }
+      }
+      final data = await _requestPlayData(
+        roomId,
+        rate: -1,
+        anonymous: alreadyGuest,
+      );
+      if (alreadyGuest && revision != DouyuUtils.accountRevision) {
+        throw const DouyuApiException('identity_changed');
+      }
+      return _qualities(
+        data,
+        anonymous: alreadyGuest,
+        recoveryReason: alreadyGuest ? _guestRooms[roomId]?.reason : null,
+      );
+    } on DouyuApiException catch (initial) {
+      final recoverable =
+          initial.code == 'stream_unavailable' ||
+          initial.code == 'qualities_empty' ||
+          initial.code == 'sign_api' ||
+          (initial.code == 'play_api' && initial.apiCode != -9);
+      if (alreadyGuest ||
+          expired ||
+          !recoverable ||
+          !DouyuUtils.hasAccountSession ||
+          DouyuUtils.accountRevision != revision) {
+        rethrow;
+      }
+      try {
+        return await _recoverGuest(roomId, revision, reason: 'refused');
+      } on DouyuApiException catch (error) {
+        if (error.code == 'identity_changed') rethrow;
+        throw initial;
+      }
+    }
+  }
+
+  Future<List<LivePlayQuality>> _recoverGuest(
+    String roomId,
+    int revision, {
+    required String reason,
+  }) async {
+    // 独立公开身份仅尝试一次。必须真的有流才启用，不删除/覆盖用户 Cookie。
+    final data = await _requestPlayData(
+      roomId,
+      rate: -1,
+      anonymous: true,
+      maxAttempts: 1,
+    );
+    if (_parsePlayUrl(data).isEmpty) {
+      throw const DouyuApiException('stream_unavailable');
+    }
+    if (revision != DouyuUtils.accountRevision) {
+      throw const DouyuApiException('identity_changed');
+    }
+    final qualities = _qualities(data, anonymous: true, recoveryReason: reason);
+    _guestRooms[roomId] = (
+      revision: revision,
+      at: DateTime.now(),
+      reason: reason,
+    );
+    if (_guestRooms.length > 64) _guestRooms.remove(_guestRooms.keys.first);
+    CoreLog.w('斗鱼当前房间已使用公开游客流 [guest_recovery]');
+    return qualities;
+  }
+
+  List<LivePlayQuality> _qualities(
+    Map<String, dynamic> playData, {
+    required bool anonymous,
+    String? recoveryReason,
+  }) {
+    final qualities = <LivePlayQuality>[];
+    String label(String name) => recoveryReason == null ? name : '$name（游客）';
+    DouyuPlayData payload(int rate, List<String> cdns) => DouyuPlayData(
+      rate,
+      cdns,
+      anonymous: anonymous,
+      recoveryReason: recoveryReason,
+      accountRevision: DouyuUtils.accountRevision,
+    );
     var cdns = _parseCdnCodes(playData);
 
     // 如果cdn以scdn开头，将其放到最后
@@ -115,15 +229,29 @@ class DouyuSite implements LiveSite {
 
     var multirates = playData["multirates"];
     if (multirates is List) {
-      for (var item in multirates) {
+      final rates = <int>{};
+      for (var item in multirates.whereType<Map>()) {
+        final rate = _asInt(item["rate"]);
+        if (rate == null || !rates.add(rate)) continue;
+        final name = item["name"]?.toString().trim() ?? "";
         qualities.add(
           LivePlayQuality(
-            quality: item["name"].toString(),
-            data: DouyuPlayData(item["rate"], cdns),
+            quality: label(name.isEmpty ? "默认" : name),
+            data: payload(rate, cdns),
           ),
         );
       }
     }
+    // 平台有时只返回当前流，不返回可切换档位；没有真实流时不能虚构成功。
+    if (qualities.isEmpty && _parsePlayUrl(playData).isNotEmpty) {
+      qualities.add(
+        LivePlayQuality(
+          quality: label("默认"),
+          data: payload(_asInt(playData["rate"]) ?? -1, cdns),
+        ),
+      );
+    }
+    if (qualities.isEmpty) throw const DouyuApiException('qualities_empty');
     return qualities;
   }
 
@@ -133,28 +261,52 @@ class DouyuSite implements LiveSite {
     required LivePlayQuality quality,
   }) async {
     var data = quality.data as DouyuPlayData;
+    final accountRevision = DouyuUtils.accountRevision;
+    if (data.accountRevision != null &&
+        data.accountRevision != accountRevision) {
+      throw const DouyuApiException('identity_changed');
+    }
+    final anonymous = data.accountRevision == null
+        ? _useGuest(detail.roomId)
+        : data.anonymous;
+    final headers = DouyuUtils.playbackHeaders(
+      detail.roomId,
+      anonymous: anonymous,
+    );
 
     List<String> urls = [];
+    DouyuApiException? lastError;
     for (var item in data.cdns) {
-      var url = await getPlayUrl(detail.roomId, data.rate, item);
-      if (url.isNotEmpty) {
-        urls.add(url);
+      try {
+        final playData = await _requestPlayData(
+          detail.roomId,
+          rate: data.rate,
+          cdn: item,
+          anonymous: anonymous,
+        );
+        final url = _parsePlayUrl(playData);
+        if (url.isEmpty) throw const DouyuApiException('stream_unavailable');
+        if (!urls.contains(url)) urls.add(url);
+      } on DouyuApiException catch (error) {
+        lastError = error;
+      }
+      if (accountRevision != DouyuUtils.accountRevision) {
+        throw const DouyuApiException('identity_changed');
       }
     }
+    if (urls.isEmpty && lastError != null) throw lastError;
     // 播放请求头补齐 Referer/Origin/UA/DID Cookie，避免 CDN 403
-    return LivePlayUrl(
-      urls: urls,
-      headers: DouyuUtils.playbackHeaders(detail.roomId),
-    );
+    return LivePlayUrl(urls: urls, headers: headers);
   }
 
-  Future<String> getPlayUrl(
-    String roomId,
-    int rate,
-    String cdn,
-  ) async {
+  Future<String> getPlayUrl(String roomId, int rate, String cdn) async {
     try {
-      var playData = await _requestPlayData(roomId, rate: rate, cdn: cdn);
+      var playData = await _requestPlayData(
+        roomId,
+        rate: rate,
+        cdn: cdn,
+        anonymous: _useGuest(roomId),
+      );
       return _parsePlayUrl(playData);
     } catch (_) {
       return "";
@@ -167,46 +319,61 @@ class DouyuSite implements LiveSite {
     String roomId, {
     int rate = -1,
     String cdn = "",
+    bool anonymous = false,
+    int maxAttempts = 2,
   }) async {
-    Object? lastError;
-    for (var attempt = 0; attempt < 2; attempt++) {
+    DouyuApiException? lastError;
+    for (var attempt = 0; attempt < maxAttempts; attempt++) {
       try {
-        var form = await DouyuUtils.buildSignedData(
+        final request = await DouyuUtils.buildSignedRequest(
           roomId: roomId,
           rate: rate,
           cdn: cdn,
           forceRefresh: attempt > 0,
+          anonymous: anonymous,
         );
-        var result = await HttpClient.instance.postJson(
+        final response = await HttpClient.instance.postJson(
           "https://www.douyu.com/lapi/live/getH5PlayV1/$roomId",
-          data: form,
-          header: DouyuUtils.requestHeaders(roomId),
+          data: request.data,
+          header: request.headers,
           formUrlEncoded: true,
         );
-        if (result is! Map) {
-          throw const FormatException("斗鱼取流响应格式错误");
+        if (!request.isCurrent) {
+          throw const DouyuApiException('identity_changed');
         }
-        var errorCode = result["error"] ?? result["code"] ?? -1;
+        final result = DouyuUtils.decodeResponse(response, phase: 'play');
+        final errorCode = _asInt(result["error"] ?? result["code"]);
+        if (errorCode == null) throw const DouyuApiException('play_data');
         if (errorCode != 0) {
-          throw Exception("斗鱼取流接口返回错误 $errorCode: ${result["msg"]}");
+          throw DouyuApiException('play_api', apiCode: errorCode);
         }
-        var data = result["data"];
-        if (data is! Map) {
-          throw const FormatException("斗鱼取流响应缺少 data");
+        final data = result["data"];
+        if (data is! Map) throw const DouyuApiException('play_data');
+        if (_asInt(data['streamStatus']) == 0) {
+          throw const DouyuApiException('stream_unavailable');
         }
         return Map<String, dynamic>.from(data);
       } catch (error) {
-        lastError = error;
+        lastError = DouyuUtils.requestFailure(error, phase: 'play');
       }
     }
-    throw Exception("斗鱼取流请求失败: $lastError");
+    throw lastError!;
+  }
+
+  static int? _asInt(dynamic value) {
+    if (value is num) {
+      return value.isFinite && value == value.roundToDouble()
+          ? value.toInt()
+          : null;
+    }
+    return int.tryParse(value?.toString() ?? '');
   }
 
   static List<String> _parseCdnCodes(Map<String, dynamic> data) {
     var result = <String>[];
     var cdnsWithName = data["cdnsWithName"];
     if (cdnsWithName is List) {
-      for (var item in cdnsWithName) {
+      for (var item in cdnsWithName.whereType<Map>()) {
         var code = item["cdn"]?.toString().trim() ?? "";
         if (code.isNotEmpty && !result.contains(code)) {
           result.add(code);
@@ -491,5 +658,14 @@ class DouyuSite implements LiveSite {
 class DouyuPlayData {
   final int rate;
   final List<String> cdns;
-  DouyuPlayData(this.rate, this.cdns);
+  final bool anonymous;
+  final String? recoveryReason;
+  final int? accountRevision;
+  DouyuPlayData(
+    this.rate,
+    this.cdns, {
+    this.anonymous = false,
+    this.recoveryReason,
+    this.accountRevision,
+  });
 }

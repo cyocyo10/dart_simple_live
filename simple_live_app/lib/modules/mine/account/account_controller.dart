@@ -180,7 +180,7 @@ class AccountController extends GetxController {
     );
     if (cookie == null || cookie.trim().isEmpty) return;
     if (!hasDouyuSession(cookie)) {
-      SmartDialog.showToast('Cookie 缺少斗鱼登录态 acf_uid / acf_auth');
+      SmartDialog.showToast('Cookie 缺少有效的斗鱼登录令牌');
       return;
     }
     if (!await _saveAccount(

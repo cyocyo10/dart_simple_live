@@ -43,6 +43,12 @@ void main() {
     'Zero Douyu user rejected',
   );
   check(!hasDouyuSession('acf_uid=123'), 'Douyu auth required');
+  check(hasDouyuSession('dy_auth=web-session'), 'Douyu web login accepted');
+  check(hasDouyuSession('acf_jwt_token=h5-session'), 'Douyu H5 JWT accepted');
+  check(
+    !hasDouyuSession('dy_auth=; acf_uid=123'),
+    'Empty web session rejected',
+  );
   check(
     hasDouyuSession('acf_uid=123; acf_auth=token'),
     'Douyu session accepted',
@@ -64,13 +70,18 @@ void main() {
     douyuLoginUrl == 'https://passport.douyu.com/',
     'Douyu targets login form',
   );
-  check(douyinLoginUrl == 'https://live.douyin.com/',
-      'Douyin uses its official HTML page, not a passport JSON API');
-  check(!isDouyinLoginPage(Uri.parse('http://live.douyin.com/')),
-      'Douyin login refuses plaintext navigation');
   check(
-      douyinLoginPageError('{"data":{"error_code":4031},"message":"error"}') !=
-          null,
-      'Douyin passport rejection is recognized even with HTTP 200');
+    douyinLoginUrl == 'https://live.douyin.com/',
+    'Douyin uses its official HTML page, not a passport JSON API',
+  );
+  check(
+    !isDouyinLoginPage(Uri.parse('http://live.douyin.com/')),
+    'Douyin login refuses plaintext navigation',
+  );
+  check(
+    douyinLoginPageError('{"data":{"error_code":4031},"message":"error"}') !=
+        null,
+    'Douyin passport rejection is recognized even with HTTP 200',
+  );
   print('Login session verification: $count checks passed');
 }

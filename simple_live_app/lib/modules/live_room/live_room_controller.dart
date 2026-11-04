@@ -34,6 +34,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 class LiveRoomController extends PlayerController with WidgetsBindingObserver {
   final Site pSite;
   final String pRoomId;
+  bool _douyuGuestNoticeShown = false;
   late LiveDanmaku liveDanmaku;
   // One timestamp per user visit; retries and refreshes only update metadata.
   DateTime _openedAt;
@@ -429,6 +430,17 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
         return;
       }
       qualites.value = result;
+      final recovery = result.first.data;
+      if (recovery is DouyuPlayData && recovery.recoveryReason != null) {
+        if (!_douyuGuestNoticeShown) {
+          _douyuGuestNoticeShown = true;
+          showRoomToast(recovery.recoveryReason == 'expired'
+              ? '斗鱼登录已过期，已切换游客播放；重新登录后恢复账号画质'
+              : '斗鱼登录态取流失败，已切换游客播放；已保存的登录信息未删除');
+        }
+      } else {
+        _douyuGuestNoticeShown = false;
+      }
       final level = await getQualityLevel();
       if (!_playback.owns(request)) return;
       currentQuality = level == 2
@@ -445,7 +457,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     } catch (e, st) {
       if (!_playback.owns(request)) return;
       Log.e("无法读取播放清晰度: $e", st);
-      showRoomToast("无法读取播放清晰度");
+      showRoomToast(e is DouyuApiException ? e.userMessage : "无法读取播放清晰度");
     }
   }
 
@@ -512,7 +524,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     } catch (e, st) {
       if (!_playback.owns(request)) return;
       Log.e("无法读取播放地址: $e", st);
-      showRoomToast("无法读取播放地址");
+      showRoomToast(e is DouyuApiException ? e.userMessage : "无法读取播放地址");
     }
   }
 
