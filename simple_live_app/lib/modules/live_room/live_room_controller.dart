@@ -240,6 +240,16 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     liveDanmaku.stop();
 
     loadData();
+    _resumeVisibleDanmaku();
+  }
+
+  // Keep the fork's closing/suspension ownership as well as the user setting.
+  void _resumeVisibleDanmaku() {
+    if (!isBackground &&
+        showDanmakuState.value &&
+        _playback.ownsRoom(_playback.current.room)) {
+      danmakuController?.resume();
+    }
   }
 
   /// 聊天栏始终滚动到底部
@@ -1224,7 +1234,10 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     // A newer refresh/reset may supersede us while native stop is pending.
     try {
       await _playback.command(_playback.current, player.stop);
-      if (_playback.ownsRoom(generation)) await loadData();
+      if (_playback.ownsRoom(generation)) {
+        _resumeVisibleDanmaku();
+        await loadData();
+      }
     } catch (e, st) {
       if (_playback.ownsRoom(generation)) {
         Log.e("切换直播间失败: $e", st);
@@ -1258,6 +1271,7 @@ ${error?.stackTrace}''');
       Log.d("返回前台");
       isBackground = false;
       _scheduleChatScroll();
+      _resumeVisibleDanmaku();
     }
   }
 

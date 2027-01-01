@@ -93,6 +93,13 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     liveDanmaku.stop();
 
     loadData();
+    _resumeVisibleDanmaku();
+  }
+
+  void _resumeVisibleDanmaku() {
+    if (!isClosed && !isBackground && showDanmakuState.value) {
+      danmakuController?.resume();
+    }
   }
 
   /// 初始化弹幕接收事件
@@ -420,6 +427,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
 
     // 刷新信息
     loadData();
+    _resumeVisibleDanmaku();
   }
 
   void nextChannel() {
@@ -482,6 +490,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     if (state == AppLifecycleState.resumed) {
       Log.d("返回前台");
       isBackground = false;
+      _resumeVisibleDanmaku();
     }
   }
 
