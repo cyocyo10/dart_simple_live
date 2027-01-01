@@ -1,6 +1,8 @@
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter/widgets.dart';
+import 'package:canvas_danmaku/canvas_danmaku.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 import 'package:media_kit/media_kit.dart';
@@ -151,6 +153,22 @@ class TestRoomController extends LiveRoomController {
   }
 }
 
+class FakeDanmakuRenderer extends Fake implements DanmakuController<dynamic> {
+  int resumes = 0;
+  @override
+  VoidCallback get resume => () {
+    resumes++;
+  };
+  @override
+  VoidCallback get clear => () {};
+}
+
+class DanmakuRoomController extends TestRoomController {
+  DanmakuRoomController(super.site, super.room);
+  @override
+  Future<void> loadData() async {}
+}
+
 Future<void> settle() async {
   for (var i = 0; i < 12; i++) {
     await Future<void>.value();
@@ -170,6 +188,32 @@ void main() {
     Get.put<DBService>(FakeDB());
   });
   tearDown(() => Get.reset());
+
+  test('danmaku refresh and resume respect visibility and closing ownership',
+      () async {
+    final controller = DanmakuRoomController(site(FakeSite()), 'room');
+    final renderer = FakeDanmakuRenderer();
+    controller.danmakuController = renderer;
+    controller.showDanmakuState.value = false;
+    controller.refreshRoom();
+    controller.didChangeAppLifecycleState(AppLifecycleState.resumed);
+    expect(renderer.resumes, 0);
+    controller.showDanmakuState.value = true;
+    controller.refreshRoom();
+    expect(renderer.resumes, 1);
+    controller.didChangeAppLifecycleState(AppLifecycleState.paused);
+    controller.refreshRoom();
+    expect(renderer.resumes, 1);
+    controller.didChangeAppLifecycleState(AppLifecycleState.resumed);
+    expect(renderer.resumes, 2);
+    await controller.resetRoom(site(FakeSite()), 'next');
+    expect(renderer.resumes, 3);
+    await controller.silenceForDesktopClose();
+    controller.didChangeAppLifecycleState(AppLifecycleState.resumed);
+    expect(renderer.resumes, 3);
+    controller.onClose();
+    await settle();
+  });
 
   test('suspended detail cannot save history; restore starts a fresh request',
       () async {
